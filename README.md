@@ -17,13 +17,24 @@ nenhum processo seja encontrado.
 go run .
 ```
 
+Antes de apresentar o menu, o programa lê uma **cópia temporária** do LevelDB para
+verificar se o override permanente já foi aplicado. Isso permite consultar o estado
+sem encerrar o Discord e sem gravar no banco real.
+
 O menu exibe a descrição da alteração e duas opções:
 
 1. **Liberar apenas dessa vez** — implementação pendente; o Discord continua em execução.
-2. **Liberar permanente** — usa a implementação atual de gravação no LevelDB.
+2. **Liberar permanente** — exibida quando o override ainda não foi aplicado.
+   Quando o override já está aplicado, a segunda opção é **Desfazer liberação permanente**.
 
-Na opção permanente, o programa encerra os processos do Discord para liberar o
-LevelDB, grava o override e solicita que o Discord seja reiniciado.
+Na opção 2, o programa encerra os processos do Discord para liberar o LevelDB:
+
+- **Liberar permanente** grava o override do Apex;
+- **Desfazer liberação permanente** remove somente o override do video guard,
+  preservando os demais overrides.
+
+Depois de qualquer gravação ou remoção, reinicie o Discord para carregar a nova
+configuração.
 
 Para testar em uma cópia do banco, mantenha o Discord em execução e informe o
 caminho da cópia com `-db`:
@@ -32,5 +43,5 @@ caminho da cópia com `-db`:
 go run . -db "C:\caminho\para\leveldb-copia"
 ```
 
-> A opção permanente encerra todos os processos `Discord.exe`, inclusive renderer,
+> A opção 2 encerra todos os processos `Discord.exe`, inclusive renderer,
 > GPU, utility e crashpad. Faça backup do perfil antes se houver trabalho não salvo.

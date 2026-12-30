@@ -54,6 +54,44 @@ func TestEnableScreenShareInUTF16Value(t *testing.T) {
 	}
 }
 
+func TestScreenSharePermanentStateAndUndo(t *testing.T) {
+	input := append([]byte{1}, []byte(`{"_state":{"clientOverrides":{"outro":{"variantId":2}}},"_version":0}`)...)
+	enabled, err := enableScreenShareInValue(input)
+	if err != nil {
+		t.Fatalf("enableScreenShareInValue: %v", err)
+	}
+	applied, err := isScreenSharePermanentlyEnabled(enabled)
+	if err != nil {
+		t.Fatalf("isScreenSharePermanentlyEnabled: %v", err)
+	}
+	if !applied {
+		t.Fatal("override permanente não foi detectado")
+	}
+
+	disabled, err := disableScreenShareInValue(enabled)
+	if err != nil {
+		t.Fatalf("disableScreenShareInValue: %v", err)
+	}
+	applied, err = isScreenSharePermanentlyEnabled(disabled)
+	if err != nil {
+		t.Fatalf("isScreenSharePermanentlyEnabled após desfazer: %v", err)
+	}
+	if applied {
+		t.Fatal("override permanente continuou presente após desfazer")
+	}
+	root, _, _, err := parseStoredValue(disabled)
+	if err != nil {
+		t.Fatalf("parseStoredValue: %v", err)
+	}
+	overrides := root["_state"].(map[string]any)["clientOverrides"].(map[string]any)
+	if _, exists := overrides[videoGuardName]; exists {
+		t.Fatal("override do video guard não foi removido")
+	}
+	if _, exists := overrides["outro"]; !exists {
+		t.Fatal("outro override foi removido junto")
+	}
+}
+
 func utf16EncodeForTest(value []byte) []byte {
 	units := utf16.Encode([]rune(string(value)))
 	result := make([]byte, len(units)*2)

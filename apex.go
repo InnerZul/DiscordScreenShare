@@ -59,20 +59,9 @@ func enableScreenShareInValue(value []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	state, ok := root["_state"].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("_state inválido no ApexExperimentStore")
-	}
-
-	var overrides map[string]any
-	if raw, exists := state["clientOverrides"]; exists && raw != nil {
-		overrides, ok = raw.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("clientOverrides inválido: %T", raw)
-		}
-	} else {
-		overrides = make(map[string]any)
+	state, overrides, err := apexStateAndOverrides(root)
+	if err != nil {
+		return nil, err
 	}
 
 	overrides[videoGuardName] = map[string]any{
@@ -85,6 +74,69 @@ func enableScreenShareInValue(value []byte) ([]byte, error) {
 	state["clientOverrides"] = overrides
 
 	return marshalStoredValue(root, prefix, utf16Encoded)
+}
+
+// isScreenSharePermanentlyEnabled informa se o override permanente foi gravado.
+func isScreenSharePermanentlyEnabled(value []byte) (bool, error) {
+	root, _, _, err := parseStoredValue(value)
+	if err != nil {
+		return false, err
+	}
+	_, overrides, err := apexStateAndOverrides(root)
+	if err != nil {
+		return false, err
+	}
+
+	raw, exists := overrides[videoGuardName]
+	if !exists {
+		return false, nil
+	}
+	override, ok := raw.(map[string]any)
+	if !ok {
+		return false, fmt.Errorf("override %s inválido: %T", videoGuardName, raw)
+	}
+	variant, ok := override["variantId"].(json.Number)
+	if !ok {
+		return false, fmt.Errorf("variantId do override %s inválido: %T", videoGuardName, override["variantId"])
+	}
+	return variant.String() == "0", nil
+}
+
+// disableScreenShareInValue remove somente o override permanente do video guard.
+func disableScreenShareInValue(value []byte) ([]byte, error) {
+	root, prefix, utf16Encoded, err := parseStoredValue(value)
+	if err != nil {
+		return nil, err
+	}
+	state, overrides, err := apexStateAndOverrides(root)
+	if err != nil {
+		return nil, err
+	}
+	if _, exists := overrides[videoGuardName]; !exists {
+		return value, nil
+	}
+
+	delete(overrides, videoGuardName)
+	state["clientOverrides"] = overrides
+	return marshalStoredValue(root, prefix, utf16Encoded)
+}
+
+func apexStateAndOverrides(root map[string]any) (map[string]any, map[string]any, error) {
+	state, ok := root["_state"].(map[string]any)
+	if !ok {
+		return nil, nil, fmt.Errorf("_state inválido no ApexExperimentStore")
+	}
+
+	var overrides map[string]any
+	if raw, exists := state["clientOverrides"]; exists && raw != nil {
+		overrides, ok = raw.(map[string]any)
+		if !ok {
+			return nil, nil, fmt.Errorf("clientOverrides inválido: %T", raw)
+		}
+	} else {
+		overrides = make(map[string]any)
+	}
+	return state, overrides, nil
 }
 
 // parseStoredValue decodifica o envelope do LevelDB do Chromium.

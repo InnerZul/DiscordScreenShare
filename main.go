@@ -40,7 +40,12 @@ func run() error {
 		return err
 	}
 
-	option, err := showMenu(os.Stdin, os.Stdout)
+	permanentApplied, err := isPermanentOverrideApplied(*dbPath)
+	if err != nil {
+		return fmt.Errorf("verificar liberação permanente: %w", err)
+	}
+
+	option, err := showMenu(os.Stdin, os.Stdout, permanentApplied)
 	if err != nil {
 		return err
 	}
@@ -51,10 +56,17 @@ func run() error {
 		fmt.Println("O Discord continua em execução.")
 		return nil
 	case menuPermanent:
-		fmt.Println("A opção \"Liberar permanente\" será aplicada agora.")
+		if permanentApplied {
+			fmt.Println("A opção \"Desfazer liberação permanente\" será executada.")
+		} else {
+			fmt.Println("A opção \"Liberar permanente\" será aplicada.")
+		}
 		fmt.Println("O Discord será encerrado para gravar a configuração no LevelDB.")
 		if err := closeDiscordProcesses(processes); err != nil {
 			return err
+		}
+		if permanentApplied {
+			return removePermanentOverride(*dbPath)
 		}
 		return applyPermanentOverride(*dbPath)
 	default:
@@ -63,11 +75,15 @@ func run() error {
 }
 
 // showMenu apresenta as opções e aguarda uma escolha válida.
-func showMenu(input io.Reader, output io.Writer) (menuOption, error) {
+func showMenu(input io.Reader, output io.Writer, permanentApplied bool) (menuOption, error) {
 	fmt.Fprintln(output, "Isso vai liberar o botão de compartilhar tela.")
 	fmt.Fprintln(output, "\nSelecione uma opção:")
 	fmt.Fprintln(output, "1 - Liberar apenas dessa vez")
-	fmt.Fprintln(output, "2 - Liberar permanente")
+	secondOption := "2 - Liberar permanente"
+	if permanentApplied {
+		secondOption = "2 - Desfazer liberação permanente"
+	}
+	fmt.Fprintln(output, secondOption)
 
 	for {
 		fmt.Fprint(output, "Digite 1 ou 2: ")
@@ -104,6 +120,24 @@ func findDiscordProcesses() ([]*winproc.Process, error) {
 }
 
 func applyPermanentOverride(dbPath string) error {
+	if err := updatePermanentOverride(dbPath, enableScreenShareInValue); err != nil {
+		return err
+	}
+	fmt.Printf("Override %s salvo com variantId=0 (videoEnabled=true).\n", videoGuardName)
+	fmt.Println("Reinicie o Discord para carregar a configuração permanente.")
+	return nil
+}
+
+func removePermanentOverride(dbPath string) error {
+	if err := updatePermanentOverride(dbPath, disableScreenShareInValue); err != nil {
+		return err
+	}
+	fmt.Printf("Override %s removido; liberação permanente desfeita.\n", videoGuardName)
+	fmt.Println("Reinicie o Discord para carregar a configuração original.")
+	return nil
+}
+
+func updatePermanentOverride(dbPath string, update func([]byte) ([]byte, error)) error {
 	db, err := leveldb.OpenFile(dbPath, nil)
 	if err != nil {
 		return fmt.Errorf("abrir LevelDB %s (feche o Discord): %w", dbPath, err)
@@ -118,17 +152,80 @@ func applyPermanentOverride(dbPath string) error {
 	if err != nil {
 		return fmt.Errorf("ler ApexExperimentStore: %w", err)
 	}
-	updated, err := enableScreenShareInValue(value)
+	updated, err := update(value)
 	if err != nil {
 		return err
 	}
 	if err := db.Put(key, updated, nil); err != nil {
 		return fmt.Errorf("gravar override do Apex: %w", err)
 	}
-
-	fmt.Printf("Override %s salvo com variantId=0 (videoEnabled=true).\n", videoGuardName)
-	fmt.Println("Reinicie o Discord para carregar a configuração permanente.")
 	return nil
+}
+
+// isPermanentOverrideApplied consulta uma cópia temporária para não precisar
+// encerrar o Discord antes de apresentar o menu.
+func isPermanentOverrideApplied(dbPath string) (bool, error) {
+	tempDir, err := os.MkdirTemp("", "discord-screenshare-leveldb-")
+	if err != nil {
+		return false, fmt.Errorf("criar cópia temporária do LevelDB: %w", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	if err := copyLevelDB(dbPath, tempDir); err != nil {
+		return false, err
+	}
+	db, err := leveldb.OpenFile(tempDir, nil)
+	if err != nil {
+		return false, fmt.Errorf("abrir cópia temporária do LevelDB: %w", err)
+	}
+	defer db.Close()
+
+	key, err := findApexStoreKey(db)
+	if err != nil {
+		return false, err
+	}
+	value, err := db.Get(key, nil)
+	if err != nil {
+		return false, fmt.Errorf("ler ApexExperimentStore na cópia temporária: %w", err)
+	}
+	return isScreenSharePermanentlyEnabled(value)
+}
+
+// copyLevelDB copia os arquivos do LevelDB, exceto o LOCK, que pertence ao
+// processo em execução e não deve ser copiado para a inspeção.
+func copyLevelDB(source, destination string) error {
+	entries, err := os.ReadDir(source)
+	if err != nil {
+		return fmt.Errorf("ler LevelDB %s: %w", source, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Name() == "LOCK" {
+			continue
+		}
+		if err := copyFile(filepath.Join(source, entry.Name()), filepath.Join(destination, entry.Name())); err != nil {
+			return fmt.Errorf("copiar arquivo %s do LevelDB: %w", entry.Name(), err)
+		}
+	}
+	return nil
+}
+
+func copyFile(source, destination string) error {
+	input, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+
+	output, err := os.Create(destination)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(output, input)
+	closeErr := output.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 func defaultDBPath() string {
