@@ -53,8 +53,9 @@ func run() error {
 
 	switch option {
 	case menuTemporary:
-		fmt.Println("A opção \"Liberar apenas dessa vez\" ainda será implementada.")
-		fmt.Println("O Discord continua em execução.")
+		if err := releaseScreenShareTemporary(processes); err != nil {
+			return err
+		}
 		return nil
 	case menuExit:
 		fmt.Println("Aplicação encerrada. O Discord continua em execução.")

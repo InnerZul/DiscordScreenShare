@@ -1,9 +1,10 @@
 # DiscordScreenShare
 
 Utilitário Windows que rehabilita **somente o compartilhamento de tela** do Discord.
-A opção permanente usa a biblioteca `winproc` para localizar os processos `Discord.exe`
-e grava no LevelDB local do Discord o override do experimento `2026-08-video-guard`
-com `variantId=0`. Nesse bundle, a variante 0 usa `defaultConfig.videoEnabled=true`.
+O utilitário usa a biblioteca `winproc` para localizar os processos `Discord.exe`.
+A opção permanente grava no LevelDB local do Discord o override do experimento
+`2026-08-video-guard` com `variantId=0`. Nesse bundle, a variante 0 usa
+`defaultConfig.videoEnabled=true`.
 
 O programa não cria uma webcam fake e não altera a enumeração de dispositivos de vídeo.
 
@@ -23,7 +24,11 @@ sem encerrar o Discord e sem gravar no banco real.
 
 O menu exibe a descrição da alteração e as opções:
 
-1. **Liberar apenas dessa vez** — implementação pendente; o Discord continua em execução.
+1. **Liberar apenas dessa vez** — aplica um override de sessão no renderer em
+   execução, sem encerrar o Discord e sem gravar no LevelDB permanente. O
+   utilitário lê o token temporário do overlay na memória do renderer e usa o
+   Discord RPC local (`OVERLAY`) para despachar
+   `APEX_EXPERIMENT_SESSION_OVERRIDE_CREATE` com `variantId=0`.
 2. **Liberar permanente** — exibida quando o override ainda não foi aplicado.
    Quando o override já está aplicado, a segunda opção é **Desfazer liberação permanente**.
 S. **Sair** — fecha a aplicação sem encerrar o Discord.
@@ -34,8 +39,12 @@ Na opção 2, o programa encerra os processos do Discord para liberar o LevelDB:
 - **Desfazer liberação permanente** remove somente o override do video guard,
   preservando os demais overrides.
 
-Depois de qualquer gravação ou remoção, reinicie o Discord para carregar a nova
-configuração.
+A opção 1 é temporária: o override de sessão desaparece quando o Discord é
+encerrado. A opção 2 continua sendo a única que grava ou remove a configuração
+permanente no LevelDB.
+
+Depois de qualquer gravação ou remoção na opção 2, reinicie o Discord para
+carregar a nova configuração.
 
 Para testar em uma cópia do banco, mantenha o Discord em execução e informe o
 caminho da cópia com `-db`:
