@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/InnerZul/winproc"
@@ -170,7 +171,14 @@ func parseOverlayToken(memory []byte) (string, bool) {
 	if err != nil || decodedToken == "" {
 		return "", false
 	}
-	return decodedToken, true
+	return trimOverlayTokenPadding(decodedToken), true
+}
+
+func trimOverlayTokenPadding(token string) string {
+	if paddingIndex := strings.IndexByte(token, '='); paddingIndex >= 0 {
+		return token[:paddingIndex+1]
+	}
+	return token
 }
 
 func findOverlayTokenEnd(memory []byte, tokenStart int) int {

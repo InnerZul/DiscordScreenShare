@@ -20,6 +20,7 @@ func TestParseOverlayToken(t *testing.T) {
 	}{
 		{name: "URL encoded", data: "build_id=x&rpc=6463&rpc_auth_token=c3nSBA6WdF0%3D\x00", want: "c3nSBA6WdF0=", wantOK: true},
 		{name: "ampersand terminator", data: "rpc_auth_token=abc%3D&other=value", want: "abc=", wantOK: true},
+		{name: "padding before adjacent character", data: "rpc_auth_token=8eVoieVCny4%3DR\x00", want: "8eVoieVCny4=", wantOK: true},
 		{name: "missing marker", data: "rpc_auth_token", wantOK: false},
 		{name: "empty value", data: "rpc_auth_token=\x00", wantOK: false},
 		{name: "invalid escape", data: "rpc_auth_token=abc%ZZ\x00", wantOK: false},
