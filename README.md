@@ -45,3 +45,20 @@ go run . -db "C:\caminho\para\leveldb-copia"
 
 > A opção 2 encerra todos os processos `Discord.exe`, inclusive renderer,
 > GPU, utility e crashpad. Faça backup do perfil antes se houver trabalho não salvo.
+
+## Compilação
+
+Execute o script na raiz do projeto:
+
+```bat
+build.bat
+```
+
+O executável será gerado em `bin\discord-screenshare.exe`. A pasta `bin/` é ignorada
+pelo Git.
+
+## Debug no VS Code
+
+Abra a pasta do projeto no VS Code com a extensão Go instalada e selecione a
+configuração **Debug DiscordScreenShare** em `.vscode/launch.json`. O debug usa o
+terminal integrado para permitir a escolha no menu.
