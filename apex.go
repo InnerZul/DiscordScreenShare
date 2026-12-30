@@ -11,191 +11,191 @@ import (
 )
 
 const (
-	apexStoreName  = "ApexExperimentStore"
-	videoGuardName = "2026-08-video-guard"
-	// MurmurHash3 x86-32 de "2026-08-video-guard", seed 0.
-	videoGuardHash = "3022613762"
-
-	preferredApexKey = "_https://discord.com\x00\x01ApexExperimentStore"
+	apexStoreName             = "ApexExperimentStore"
+	videoGuardName            = "2026-08-video-guard"
+	videoGuardHash            = "3022613762"
+	videoGuardVariantIDString = "0"
+	preferredApexKey          = "_https://discord.com\x00\x01ApexExperimentStore"
+	apexStateKey              = "_state"
+	apexClientOverridesKey    = "clientOverrides"
 )
 
-// findApexStoreKey localiza a chave do store persistido pelo Discord.
-func findApexStoreKey(db *leveldb.DB) ([]byte, error) {
-	preferred := []byte(preferredApexKey)
-	if _, err := db.Get(preferred, nil); err == nil {
-		return preferred, nil
+func findApexStoreKey(levelDB *leveldb.DB) ([]byte, error) {
+	preferredKey := []byte(preferredApexKey)
+	if _, err := levelDB.Get(preferredKey, nil); err == nil {
+		return preferredKey, nil
 	} else if err != leveldb.ErrNotFound {
 		return nil, fmt.Errorf("ler chave preferida do Apex: %w", err)
 	}
 
-	iterator := db.NewIterator(nil, nil)
+	iterator := levelDB.NewIterator(nil, nil)
 	defer iterator.Release()
 
-	var matches [][]byte
+	var matchingKeys [][]byte
 	for iterator.Next() {
-		key := append([]byte(nil), iterator.Key()...)
-		lowerKey := bytes.ToLower(key)
-		if bytes.Contains(lowerKey, []byte("discord")) && bytes.Contains(key, []byte(apexStoreName)) {
-			matches = append(matches, key)
+		candidateKey := append([]byte(nil), iterator.Key()...)
+		if isApexExperimentStoreKey(candidateKey) {
+			matchingKeys = append(matchingKeys, candidateKey)
 		}
 	}
 	if err := iterator.Error(); err != nil {
 		return nil, fmt.Errorf("procurar ApexExperimentStore: %w", err)
 	}
-	if len(matches) == 0 {
+	if len(matchingKeys) == 0 {
 		return nil, fmt.Errorf("ApexExperimentStore não encontrado no LevelDB")
 	}
-	if len(matches) > 1 {
+	if len(matchingKeys) > 1 {
 		return nil, fmt.Errorf("mais de um ApexExperimentStore encontrado; informe o LevelDB correto")
 	}
-	return matches[0], nil
+	return matchingKeys[0], nil
 }
 
-// enableScreenShareInValue altera somente o override do video guard.
-// A variante 0 não existe em variations; o Discord usa defaultConfig,
-// que contém videoEnabled:true no bundle analyzed.
-func enableScreenShareInValue(value []byte) ([]byte, error) {
-	root, prefix, utf16Encoded, err := parseStoredValue(value)
+func isApexExperimentStoreKey(key []byte) bool {
+	lowerKey := bytes.ToLower(key)
+	return bytes.Contains(lowerKey, []byte("discord")) && bytes.Contains(key, []byte(apexStoreName))
+}
+
+func enableScreenShareInValue(encodedValue []byte) ([]byte, error) {
+	apexRoot, encodingPrefix, usesUTF16LE, err := parseStoredValue(encodedValue)
 	if err != nil {
 		return nil, err
 	}
-	state, overrides, err := apexStateAndOverrides(root)
+	apexState, clientOverrides, err := apexStateAndClientOverrides(apexRoot)
 	if err != nil {
 		return nil, err
 	}
 
-	overrides[videoGuardName] = map[string]any{
+	clientOverrides[videoGuardName] = map[string]any{
 		"hashedName":              json.Number(videoGuardHash),
-		"variantId":               json.Number("0"),
+		"variantId":               json.Number(videoGuardVariantIDString),
 		"isOverride":              true,
 		"isAppLaunch":             false,
 		"exposureTrackingEnabled": false,
 	}
-	state["clientOverrides"] = overrides
+	apexState[apexClientOverridesKey] = clientOverrides
 
-	return marshalStoredValue(root, prefix, utf16Encoded)
+	return marshalStoredValue(apexRoot, encodingPrefix, usesUTF16LE)
 }
 
-// isScreenSharePermanentlyEnabled informa se o override permanente foi gravado.
-func isScreenSharePermanentlyEnabled(value []byte) (bool, error) {
-	root, _, _, err := parseStoredValue(value)
+func isScreenSharePermanentlyEnabled(encodedValue []byte) (bool, error) {
+	apexRoot, _, _, err := parseStoredValue(encodedValue)
 	if err != nil {
 		return false, err
 	}
-	_, overrides, err := apexStateAndOverrides(root)
+	_, clientOverrides, err := apexStateAndClientOverrides(apexRoot)
 	if err != nil {
 		return false, err
 	}
 
-	raw, exists := overrides[videoGuardName]
+	rawVideoGuardOverride, exists := clientOverrides[videoGuardName]
 	if !exists {
 		return false, nil
 	}
-	override, ok := raw.(map[string]any)
+	videoGuardOverride, ok := rawVideoGuardOverride.(map[string]any)
 	if !ok {
-		return false, fmt.Errorf("override %s inválido: %T", videoGuardName, raw)
+		return false, fmt.Errorf("override %s inválido: %T", videoGuardName, rawVideoGuardOverride)
 	}
-	variant, ok := override["variantId"].(json.Number)
+	variantID, ok := videoGuardOverride["variantId"].(json.Number)
 	if !ok {
-		return false, fmt.Errorf("variantId do override %s inválido: %T", videoGuardName, override["variantId"])
+		return false, fmt.Errorf("variantId do override %s inválido: %T", videoGuardName, videoGuardOverride["variantId"])
 	}
-	return variant.String() == "0", nil
+	return variantID.String() == videoGuardVariantIDString, nil
 }
 
-// disableScreenShareInValue remove somente o override permanente do video guard.
-func disableScreenShareInValue(value []byte) ([]byte, error) {
-	root, prefix, utf16Encoded, err := parseStoredValue(value)
+func disableScreenShareInValue(encodedValue []byte) ([]byte, error) {
+	apexRoot, encodingPrefix, usesUTF16LE, err := parseStoredValue(encodedValue)
 	if err != nil {
 		return nil, err
 	}
-	state, overrides, err := apexStateAndOverrides(root)
+	apexState, clientOverrides, err := apexStateAndClientOverrides(apexRoot)
 	if err != nil {
 		return nil, err
 	}
-	if _, exists := overrides[videoGuardName]; !exists {
-		return value, nil
+	if _, exists := clientOverrides[videoGuardName]; !exists {
+		return encodedValue, nil
 	}
 
-	delete(overrides, videoGuardName)
-	state["clientOverrides"] = overrides
-	return marshalStoredValue(root, prefix, utf16Encoded)
+	delete(clientOverrides, videoGuardName)
+	apexState[apexClientOverridesKey] = clientOverrides
+	return marshalStoredValue(apexRoot, encodingPrefix, usesUTF16LE)
 }
 
-func apexStateAndOverrides(root map[string]any) (map[string]any, map[string]any, error) {
-	state, ok := root["_state"].(map[string]any)
+func apexStateAndClientOverrides(apexRoot map[string]any) (map[string]any, map[string]any, error) {
+	apexState, ok := apexRoot[apexStateKey].(map[string]any)
 	if !ok {
 		return nil, nil, fmt.Errorf("_state inválido no ApexExperimentStore")
 	}
 
-	var overrides map[string]any
-	if raw, exists := state["clientOverrides"]; exists && raw != nil {
-		overrides, ok = raw.(map[string]any)
-		if !ok {
-			return nil, nil, fmt.Errorf("clientOverrides inválido: %T", raw)
-		}
-	} else {
-		overrides = make(map[string]any)
+	rawClientOverrides, exists := apexState[apexClientOverridesKey]
+	if !exists || rawClientOverrides == nil {
+		return apexState, make(map[string]any), nil
 	}
-	return state, overrides, nil
+	clientOverrides, ok := rawClientOverrides.(map[string]any)
+	if !ok {
+		return nil, nil, fmt.Errorf("clientOverrides inválido: %T", rawClientOverrides)
+	}
+	return apexState, clientOverrides, nil
 }
 
-// parseStoredValue decodifica o envelope do LevelDB do Chromium.
-// O primeiro byte identifica a codificação; o JSON pode estar em UTF-8 ou UTF-16LE.
-func parseStoredValue(value []byte) (map[string]any, byte, bool, error) {
-	if len(value) < 2 {
+func parseStoredValue(encodedValue []byte) (map[string]any, byte, bool, error) {
+	if len(encodedValue) < 2 {
 		return nil, 0, false, fmt.Errorf("valor do Apex vazio ou truncado")
 	}
 
-	prefix := value[0]
-	payload := value[1:]
-	var root map[string]any
-	if err := decodeJSON(payload, &root); err == nil {
-		return root, prefix, false, nil
+	encodingPrefix := encodedValue[0]
+	jsonPayload := encodedValue[1:]
+	var apexRoot map[string]any
+	if err := decodeJSON(jsonPayload, &apexRoot); err == nil {
+		return apexRoot, encodingPrefix, false, nil
 	}
 
-	text, err := decodeUTF16LE(payload)
+	decodedText, err := decodeUTF16LE(jsonPayload)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("decodificar valor do Apex: %w", err)
 	}
-	if err := decodeJSON([]byte(text), &root); err != nil {
+	if err := decodeJSON([]byte(decodedText), &apexRoot); err != nil {
 		return nil, 0, false, fmt.Errorf("JSON inválido no ApexExperimentStore: %w", err)
 	}
-	return root, prefix, true, nil
+	return apexRoot, encodingPrefix, true, nil
 }
 
-func decodeJSON(payload []byte, root *map[string]any) error {
-	decoder := json.NewDecoder(bytes.NewReader(payload))
+func decodeJSON(jsonPayload []byte, apexRoot *map[string]any) error {
+	decoder := json.NewDecoder(bytes.NewReader(jsonPayload))
 	decoder.UseNumber()
-	return decoder.Decode(root)
+	return decoder.Decode(apexRoot)
 }
 
-func decodeUTF16LE(payload []byte) (string, error) {
-	if len(payload)%2 != 0 {
+func decodeUTF16LE(encodedPayload []byte) (string, error) {
+	if len(encodedPayload)%2 != 0 {
 		return "", fmt.Errorf("tamanho ímpar em UTF-16LE")
 	}
-	units := make([]uint16, len(payload)/2)
-	for i := range units {
-		units[i] = binary.LittleEndian.Uint16(payload[i*2:])
+	utf16Units := make([]uint16, len(encodedPayload)/2)
+	for index := range utf16Units {
+		utf16Units[index] = binary.LittleEndian.Uint16(encodedPayload[index*2:])
 	}
-	return string(utf16.Decode(units)), nil
+	return string(utf16.Decode(utf16Units)), nil
 }
 
-func marshalStoredValue(root map[string]any, prefix byte, utf16Encoded bool) ([]byte, error) {
-	payload, err := json.Marshal(root)
+func marshalStoredValue(apexRoot map[string]any, encodingPrefix byte, usesUTF16LE bool) ([]byte, error) {
+	jsonPayload, err := json.Marshal(apexRoot)
 	if err != nil {
 		return nil, fmt.Errorf("codificar JSON do Apex: %w", err)
 	}
-	if utf16Encoded {
-		units := utf16.Encode([]rune(string(payload)))
-		utf16Payload := make([]byte, len(units)*2)
-		for i, unit := range units {
-			binary.LittleEndian.PutUint16(utf16Payload[i*2:], unit)
-		}
-		payload = utf16Payload
+	if usesUTF16LE {
+		jsonPayload = encodeUTF16LE(jsonPayload)
 	}
 
-	result := make([]byte, 1+len(payload))
-	result[0] = prefix
-	copy(result[1:], payload)
-	return result, nil
+	encodedValue := make([]byte, 1+len(jsonPayload))
+	encodedValue[0] = encodingPrefix
+	copy(encodedValue[1:], jsonPayload)
+	return encodedValue, nil
+}
+
+func encodeUTF16LE(jsonPayload []byte) []byte {
+	utf16Units := utf16.Encode([]rune(string(jsonPayload)))
+	encodedPayload := make([]byte, len(utf16Units)*2)
+	for index, utf16Unit := range utf16Units {
+		binary.LittleEndian.PutUint16(encodedPayload[index*2:], utf16Unit)
+	}
+	return encodedPayload
 }

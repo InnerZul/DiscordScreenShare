@@ -16,196 +16,266 @@ import (
 )
 
 const (
-	discordRPCEndpoint = "http://127.0.0.1:6463/rpc?v=1"
-	discordRPCOrigin   = "https://discord.com"
-	overlayTokenMarker = "rpc_auth_token="
+	discordRPCEndpoint            = "http://127.0.0.1:6463/rpc?v=1"
+	discordRPCOrigin              = "https://discord.com"
+	overlayTokenMarker            = "rpc_auth_token="
+	overlayRPCCommand             = "OVERLAY"
+	overlayDispatchType           = "DISPATCH"
+	apexSessionOverrideCreateType = "APEX_EXPERIMENT_SESSION_OVERRIDE_CREATE"
+	videoGuardVariantID           = 0
+	overlayTokenMaxLength         = 256
+	overlayMemoryReadSize         = 512
+	rpcResponseMaxBytes           = 1024 * 1024
+	rpcRequestTimeout             = 15 * time.Second
 )
 
-type overlayRPCResponse struct {
-	Cmd   string          `json:"cmd"`
-	Data  json.RawMessage `json:"data"`
-	Evt   string          `json:"evt"`
-	Nonce string          `json:"nonce"`
+type overlayRPCRequest struct {
+	Cmd   string              `json:"cmd"`
+	Nonce string              `json:"nonce"`
+	Args  overlayRPCArguments `json:"args"`
 }
 
-// releaseScreenShareTemporary cria um override de sessão no renderer em
-// execução. Ele não grava no LevelDB e termina quando o Discord é encerrado.
+type overlayRPCArguments struct {
+	Token    string                       `json:"token"`
+	Type     string                       `json:"type"`
+	Payloads []apexSessionOverridePayload `json:"payloads"`
+}
+
+type apexSessionOverridePayload struct {
+	Type           string `json:"type"`
+	ExperimentName string `json:"experimentName"`
+	VariantID      int    `json:"variantId"`
+}
+
+type overlayRPCResponse struct {
+	Command string          `json:"cmd"`
+	Data    json.RawMessage `json:"data"`
+	Event   string          `json:"evt"`
+	Nonce   string          `json:"nonce"`
+}
+
+type rpcErrorPayload struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
 func releaseScreenShareTemporary(processes []*winproc.Process) error {
-	tokens, err := findOverlayTokens(processes)
+	overlayTokens, err := findOverlayTokens(processes)
 	if err != nil {
 		return fmt.Errorf("localizar token temporário do Discord RPC: %w", err)
 	}
-	if len(tokens) == 0 {
+	if len(overlayTokens) == 0 {
 		return fmt.Errorf("token temporário do Discord RPC não encontrado nos renderers")
 	}
+	return dispatchFirstAvailableOverlayToken(overlayTokens)
+}
 
+func dispatchFirstAvailableOverlayToken(overlayTokens []string) error {
 	var dispatchErrors []error
-	for _, token := range tokens {
-		if err := dispatchTemporaryOverride(token); err != nil {
+	for _, overlayToken := range overlayTokens {
+		if err := dispatchTemporaryOverride(overlayToken); err != nil {
 			dispatchErrors = append(dispatchErrors, err)
 			continue
 		}
-		fmt.Printf("Override temporário %s aplicado no processo em execução (variantId=0).\n", videoGuardName)
-		fmt.Println("O LevelDB permanente não foi alterado; o Discord continua em execução.")
+		printTemporaryOverrideSuccess()
 		return nil
 	}
-
 	return fmt.Errorf("não foi possível aplicar o override temporário: %w", errors.Join(dispatchErrors...))
 }
 
-// findOverlayTokens procura a URL temporária do overlay nos renderers. O token
-// é gerado pelo próprio Discord a cada inicialização e é necessário para o
-// comando OVERLAY, que permite despachar a ação Apex de sessão.
+func printTemporaryOverrideSuccess() {
+	fmt.Printf("Override temporário %s aplicado no processo em execução (variantId=0).\n", videoGuardName)
+	fmt.Println("O LevelDB permanente não foi alterado; o Discord continua em execução.")
+}
+
 func findOverlayTokens(processes []*winproc.Process) ([]string, error) {
-	candidates := make([]*winproc.Process, 0, len(processes))
-	for _, process := range processes {
-		if _, err := process.Modules().FindByName("discord_voice.node"); err == nil {
-			candidates = append(candidates, process)
-		}
-	}
+	candidates := rendererProcessesWithVoiceModule(processes)
 	if len(candidates) == 0 {
-		// Alguns builds não expõem o módulo pelo EnumProcessModules. Nesse
-		// caso, a busca em todos os processos ainda é segura e restritiva.
 		candidates = processes
 	}
 
-	seen := make(map[string]bool)
-	tokens := make([]string, 0)
+	seenTokens := make(map[string]bool)
+	var overlayTokens []string
 	var scanErrors []error
-	for _, process := range candidates {
-		addresses, err := process.Memory().FindAll([]byte(overlayTokenMarker))
-		if err != nil {
-			scanErrors = append(scanErrors, fmt.Errorf("PID %d: %w", process.PID(), err))
-			continue
+	for _, discordProcess := range candidates {
+		processTokens, processErr := readOverlayTokens(discordProcess)
+		for _, overlayToken := range processTokens {
+			if seenTokens[overlayToken] {
+				continue
+			}
+			seenTokens[overlayToken] = true
+			overlayTokens = append(overlayTokens, overlayToken)
 		}
-		for _, address := range addresses {
-			data, err := process.Memory().ReadBytes(address, 512)
-			if err != nil {
-				scanErrors = append(scanErrors, fmt.Errorf("PID %d, endereço %s: %w", process.PID(), address, err))
-				continue
-			}
-			token, ok := parseOverlayToken(data)
-			if !ok || seen[token] {
-				continue
-			}
-			seen[token] = true
-			tokens = append(tokens, token)
+		if processErr != nil {
+			scanErrors = append(scanErrors, fmt.Errorf("PID %d: %w", discordProcess.PID(), processErr))
 		}
 	}
-	if len(tokens) == 0 && len(scanErrors) > 0 {
+	if len(overlayTokens) == 0 && len(scanErrors) > 0 {
 		return nil, errors.Join(scanErrors...)
 	}
-	return tokens, nil
+	return overlayTokens, nil
 }
 
-// parseOverlayToken extrai e decodifica o valor de rpc_auth_token de uma
-// região de memória. A URL pode terminar em &, NUL ou outro byte de controle.
-func parseOverlayToken(data []byte) (string, bool) {
-	index := bytes.Index(data, []byte(overlayTokenMarker))
-	if index < 0 {
+func rendererProcessesWithVoiceModule(processes []*winproc.Process) []*winproc.Process {
+	candidates := make([]*winproc.Process, 0, len(processes))
+	for _, discordProcess := range processes {
+		if hasDiscordVoiceModule(discordProcess) {
+			candidates = append(candidates, discordProcess)
+		}
+	}
+	return candidates
+}
+
+func hasDiscordVoiceModule(discordProcess *winproc.Process) bool {
+	_, err := discordProcess.Modules().FindByName("discord_voice.node")
+	return err == nil
+}
+
+func readOverlayTokens(discordProcess *winproc.Process) ([]string, error) {
+	addresses, err := discordProcess.Memory().FindAll([]byte(overlayTokenMarker))
+	if err != nil {
+		return nil, err
+	}
+
+	var overlayTokens []string
+	var readErrors []error
+	for _, address := range addresses {
+		memory, err := discordProcess.Memory().ReadBytes(address, overlayMemoryReadSize)
+		if err != nil {
+			readErrors = append(readErrors, fmt.Errorf("endereço %s: %w", address, err))
+			continue
+		}
+		if overlayToken, ok := parseOverlayToken(memory); ok {
+			overlayTokens = append(overlayTokens, overlayToken)
+		}
+	}
+	if len(readErrors) > 0 {
+		return overlayTokens, errors.Join(readErrors...)
+	}
+	return overlayTokens, nil
+}
+
+func parseOverlayToken(memory []byte) (string, bool) {
+	markerIndex := bytes.Index(memory, []byte(overlayTokenMarker))
+	if markerIndex < 0 {
 		return "", false
 	}
-	start := index + len(overlayTokenMarker)
-	end := start
-	for end < len(data) && end-start < 256 {
-		value := data[end]
-		if value == 0 || value == '&' || value == ' ' || value == '\t' || value == '\r' || value == '\n' {
+	tokenStart := markerIndex + len(overlayTokenMarker)
+	tokenEnd := findOverlayTokenEnd(memory, tokenStart)
+	if tokenEnd == tokenStart {
+		return "", false
+	}
+
+	decodedToken, err := url.QueryUnescape(string(memory[tokenStart:tokenEnd]))
+	if err != nil || decodedToken == "" {
+		return "", false
+	}
+	return decodedToken, true
+}
+
+func findOverlayTokenEnd(memory []byte, tokenStart int) int {
+	tokenEnd := tokenStart
+	for tokenEnd < len(memory) && tokenEnd-tokenStart < overlayTokenMaxLength {
+		if isOverlayTokenTerminator(memory[tokenEnd]) {
 			break
 		}
-		end++
+		tokenEnd++
 	}
-	if end == start {
-		return "", false
-	}
-	token, err := url.QueryUnescape(string(data[start:end]))
-	if err != nil || token == "" {
-		return "", false
-	}
-	return token, true
+	return tokenEnd
 }
 
-func dispatchTemporaryOverride(token string) error {
-	return dispatchTemporaryOverrideAt(discordRPCEndpoint, token)
+func isOverlayTokenTerminator(value byte) bool {
+	switch value {
+	case 0, '&', ' ', '\t', '\r', '\n':
+		return true
+	default:
+		return false
+	}
 }
 
-func dispatchTemporaryOverrideAt(endpoint, token string) error {
-	nonce := fmt.Sprintf("discord-screenshare-%d", time.Now().UnixNano())
-	payload := map[string]any{
-		"cmd":   "OVERLAY",
-		"nonce": nonce,
-		"args": map[string]any{
-			"token": token,
-			"type":  "DISPATCH",
-			"payloads": []map[string]any{
+func dispatchTemporaryOverride(overlayToken string) error {
+	return dispatchTemporaryOverrideAt(discordRPCEndpoint, overlayToken)
+}
+
+func dispatchTemporaryOverrideAt(rpcEndpoint, overlayToken string) error {
+	requestPayload := overlayRPCRequest{
+		Cmd:   overlayRPCCommand,
+		Nonce: newOverlayRequestNonce(),
+		Args: overlayRPCArguments{
+			Token: overlayToken,
+			Type:  overlayDispatchType,
+			Payloads: []apexSessionOverridePayload{
 				{
-					"type":           "APEX_EXPERIMENT_SESSION_OVERRIDE_CREATE",
-					"experimentName": videoGuardName,
-					"variantId":      0,
+					Type:           apexSessionOverrideCreateType,
+					ExperimentName: videoGuardName,
+					VariantID:      videoGuardVariantID,
 				},
 			},
 		},
 	}
-	body, err := json.Marshal(payload)
+	requestBody, err := json.Marshal(requestPayload)
 	if err != nil {
 		return fmt.Errorf("codificar requisição RPC: %w", err)
 	}
 
-	request, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	httpRequest, err := http.NewRequest(http.MethodPost, rpcEndpoint, bytes.NewReader(requestBody))
 	if err != nil {
 		return fmt.Errorf("criar requisição RPC: %w", err)
 	}
-	// Sem client_id, o Discord concede os escopos privados a uma origin
-	// controlada por ele. O token OVERLAY valida a conexão individualmente.
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Origin", discordRPCOrigin)
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Origin", discordRPCOrigin)
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	response, err := client.Do(request)
+	httpClient := &http.Client{Timeout: rpcRequestTimeout}
+	httpResponse, err := httpClient.Do(httpRequest)
 	if err != nil {
 		return fmt.Errorf("chamar Discord RPC: %w", err)
 	}
-	defer response.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 1024*1024))
+	defer httpResponse.Body.Close()
+	responseBody, err := io.ReadAll(io.LimitReader(httpResponse.Body, rpcResponseMaxBytes))
 	if err != nil {
 		return fmt.Errorf("ler resposta do Discord RPC: %w", err)
 	}
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("Discord RPC respondeu HTTP %d: %s", response.StatusCode, string(responseBody))
+	if httpResponse.StatusCode != http.StatusOK {
+		return fmt.Errorf("Discord RPC respondeu HTTP %d: %s", httpResponse.StatusCode, string(responseBody))
 	}
 
-	var reply overlayRPCResponse
-	if err := json.Unmarshal(responseBody, &reply); err != nil {
+	var rpcReply overlayRPCResponse
+	if err := json.Unmarshal(responseBody, &rpcReply); err != nil {
 		return fmt.Errorf("decodificar resposta do Discord RPC: %w", err)
 	}
-	if reply.Cmd != "OVERLAY" || reply.Nonce != nonce {
-		return fmt.Errorf("resposta RPC inesperada: cmd=%q nonce=%q", reply.Cmd, reply.Nonce)
+	if rpcReply.Command != overlayRPCCommand || rpcReply.Nonce != requestPayload.Nonce {
+		return fmt.Errorf("resposta RPC inesperada: cmd=%q nonce=%q", rpcReply.Command, rpcReply.Nonce)
 	}
-	if reply.Evt == "ERROR" || hasRPCError(reply.Data) {
-		return fmt.Errorf("Discord RPC recusou OVERLAY: %s", rpcErrorMessage(reply.Data))
+	if rpcReply.Event == "ERROR" || hasRPCError(rpcReply.Data) {
+		return fmt.Errorf("Discord RPC recusou OVERLAY: %s", formatRPCError(rpcReply.Data))
 	}
 	return nil
 }
 
-func hasRPCError(data json.RawMessage) bool {
-	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
-		return false
-	}
-	var payload struct {
-		Code int `json:"code"`
-	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return false
-	}
-	return payload.Code != 0
+func newOverlayRequestNonce() string {
+	return fmt.Sprintf("discord-screenshare-%d", time.Now().UnixNano())
 }
 
-func rpcErrorMessage(data json.RawMessage) string {
-	var payload struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(data, &payload); err != nil || payload.Message == "" {
+func hasRPCError(data json.RawMessage) bool {
+	errorPayload, err := decodeRPCErrorPayload(data)
+	return err == nil && errorPayload.Code != 0
+}
+
+func formatRPCError(data json.RawMessage) string {
+	errorPayload, err := decodeRPCErrorPayload(data)
+	if err != nil || errorPayload.Message == "" {
 		return string(data)
 	}
-	return fmt.Sprintf("código %d: %s", payload.Code, payload.Message)
+	return fmt.Sprintf("código %d: %s", errorPayload.Code, errorPayload.Message)
+}
+
+func decodeRPCErrorPayload(data json.RawMessage) (rpcErrorPayload, error) {
+	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+		return rpcErrorPayload{}, nil
+	}
+	var errorPayload rpcErrorPayload
+	if err := json.Unmarshal(data, &errorPayload); err != nil {
+		return rpcErrorPayload{}, err
+	}
+	return errorPayload, nil
 }

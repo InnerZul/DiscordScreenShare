@@ -15,7 +15,14 @@ import (
 	"github.com/syndtr/goleveldb/leveldb"
 )
 
-var terminateProcessProc = syscall.NewLazyDLL("kernel32.dll").NewProc("TerminateProcess")
+const (
+	processTerminateAccess  = 0x0001
+	levelDBLockFileName     = "LOCK"
+	processExitTimeout      = 10 * time.Second
+	processExitPollInterval = 100 * time.Millisecond
+)
+
+var terminateProcessFunction = syscall.NewLazyDLL("kernel32.dll").NewProc("TerminateProcess")
 
 type menuOption int
 
@@ -33,72 +40,86 @@ func main() {
 }
 
 func run() error {
-	dbPath := flag.String("db", defaultDBPath(), "caminho do LevelDB local do Discord")
+	levelDBPath := flag.String("db", defaultDBPath(), "caminho do LevelDB local do Discord")
 	flag.Parse()
 
-	processes, err := findDiscordProcesses()
+	discordProcesses, err := findDiscordProcesses()
 	if err != nil {
 		return err
 	}
 
-	permanentApplied, err := isPermanentOverrideApplied(*dbPath)
+	permanentOverrideApplied, err := isPermanentOverrideApplied(*levelDBPath)
 	if err != nil {
 		return fmt.Errorf("verificar liberação permanente: %w", err)
 	}
 
-	option, err := showMenu(os.Stdin, os.Stdout, permanentApplied)
+	selectedOption, err := showMenu(os.Stdin, os.Stdout, permanentOverrideApplied)
 	if err != nil {
 		return err
 	}
 
-	switch option {
+	switch selectedOption {
 	case menuTemporary:
-		if err := releaseScreenShareTemporary(processes); err != nil {
-			return err
-		}
-		return nil
+		return releaseScreenShareTemporary(discordProcesses)
 	case menuExit:
 		fmt.Println("Aplicação encerrada. O Discord continua em execução.")
 		return nil
 	case menuPermanent:
-		if permanentApplied {
-			fmt.Println("A opção \"Desfazer liberação permanente\" será executada.")
-		} else {
-			fmt.Println("A opção \"Liberar permanente\" será aplicada.")
-		}
-		fmt.Println("O Discord será encerrado para gravar a configuração no LevelDB.")
-		if err := closeDiscordProcesses(processes); err != nil {
-			return err
-		}
-		if permanentApplied {
-			return removePermanentOverride(*dbPath)
-		}
-		return applyPermanentOverride(*dbPath)
+		return changePermanentOverride(*levelDBPath, discordProcesses, permanentOverrideApplied)
 	default:
-		return fmt.Errorf("opção de menu inválida: %d", option)
+		return fmt.Errorf("opção de menu inválida: %d", selectedOption)
 	}
 }
 
-// showMenu apresenta as opções e aguarda uma escolha válida.
-func showMenu(input io.Reader, output io.Writer, permanentApplied bool) (menuOption, error) {
+func changePermanentOverride(levelDBPath string, discordProcesses []*winproc.Process, permanentOverrideApplied bool) error {
+	printPermanentOverrideAction(permanentOverrideApplied)
+	fmt.Println("O Discord será encerrado para gravar a configuração no LevelDB.")
+	if err := closeDiscordProcesses(discordProcesses); err != nil {
+		return err
+	}
+	if permanentOverrideApplied {
+		return removePermanentOverride(levelDBPath)
+	}
+	return applyPermanentOverride(levelDBPath)
+}
+
+func printPermanentOverrideAction(permanentOverrideApplied bool) {
+	if permanentOverrideApplied {
+		fmt.Println("A opção \"Desfazer liberação permanente\" será executada.")
+		return
+	}
+	fmt.Println("A opção \"Liberar permanente\" será aplicada.")
+}
+
+func showMenu(input io.Reader, output io.Writer, permanentOverrideApplied bool) (menuOption, error) {
+	printMenuOptions(output, permanentOverrideApplied)
+	return readMenuOption(input, output)
+}
+
+func printMenuOptions(output io.Writer, permanentOverrideApplied bool) {
 	fmt.Fprintln(output, "Isso vai liberar o botão de compartilhar tela.")
 	fmt.Fprintln(output, "\nSelecione uma opção:")
 	fmt.Fprintln(output, "1 - Liberar apenas dessa vez")
-	secondOption := "2 - Liberar permanente"
-	if permanentApplied {
-		secondOption = "2 - Desfazer liberação permanente"
-	}
-	fmt.Fprintln(output, secondOption)
+	fmt.Fprintln(output, permanentMenuOptionLabel(permanentOverrideApplied))
 	fmt.Fprintln(output, "S - Sair")
+}
 
+func permanentMenuOptionLabel(permanentOverrideApplied bool) string {
+	if permanentOverrideApplied {
+		return "2 - Desfazer liberação permanente"
+	}
+	return "2 - Liberar permanente"
+}
+
+func readMenuOption(input io.Reader, output io.Writer) (menuOption, error) {
 	for {
 		fmt.Fprint(output, "Digite 1, 2 ou S: ")
-		var choice string
-		if _, err := fmt.Fscan(input, &choice); err != nil {
+		var menuChoice string
+		if _, err := fmt.Fscan(input, &menuChoice); err != nil {
 			return 0, fmt.Errorf("ler opção do menu: %w", err)
 		}
 
-		switch choice {
+		switch menuChoice {
 		case "1":
 			return menuTemporary, nil
 		case "2":
@@ -111,24 +132,23 @@ func showMenu(input io.Reader, output io.Writer, permanentApplied bool) (menuOpt
 	}
 }
 
-// findDiscordProcesses exige que o Discord esteja em execução na inicialização.
 func findDiscordProcesses() ([]*winproc.Process, error) {
-	processes, err := winproc.Processes().FindByName("Discord.exe")
+	discordProcesses, err := winproc.Processes().FindByName("Discord.exe")
 	if err != nil {
 		return nil, fmt.Errorf("localizar Discord com winproc: %w", err)
 	}
-	if len(processes) == 0 {
+	if len(discordProcesses) == 0 {
 		return nil, fmt.Errorf("Discord não está em execução. Inicie o Discord antes de iniciar a aplicação.")
 	}
 
-	for _, process := range processes {
-		fmt.Printf("Discord.exe encontrado: PID %d\n", process.PID())
+	for _, discordProcess := range discordProcesses {
+		fmt.Printf("Discord.exe encontrado: PID %d\n", discordProcess.PID())
 	}
-	return processes, nil
+	return discordProcesses, nil
 }
 
-func applyPermanentOverride(dbPath string) error {
-	if err := updatePermanentOverride(dbPath, enableScreenShareInValue); err != nil {
+func applyPermanentOverride(levelDBPath string) error {
+	if err := updatePermanentOverride(levelDBPath, enableScreenShareInValue); err != nil {
 		return err
 	}
 	fmt.Printf("Override %s salvo com variantId=0 (videoEnabled=true).\n", videoGuardName)
@@ -136,8 +156,8 @@ func applyPermanentOverride(dbPath string) error {
 	return nil
 }
 
-func removePermanentOverride(dbPath string) error {
-	if err := updatePermanentOverride(dbPath, disableScreenShareInValue); err != nil {
+func removePermanentOverride(levelDBPath string) error {
+	if err := updatePermanentOverride(levelDBPath, disableScreenShareInValue); err != nil {
 		return err
 	}
 	fmt.Printf("Override %s removido; liberação permanente desfeita.\n", videoGuardName)
@@ -145,115 +165,113 @@ func removePermanentOverride(dbPath string) error {
 	return nil
 }
 
-func updatePermanentOverride(dbPath string, update func([]byte) ([]byte, error)) error {
-	db, err := leveldb.OpenFile(dbPath, nil)
+func updatePermanentOverride(levelDBPath string, updateValue func([]byte) ([]byte, error)) error {
+	levelDB, err := leveldb.OpenFile(levelDBPath, nil)
 	if err != nil {
-		return fmt.Errorf("abrir LevelDB %s (feche o Discord): %w", dbPath, err)
+		return fmt.Errorf("abrir LevelDB %s (feche o Discord): %w", levelDBPath, err)
 	}
-	defer db.Close()
+	defer levelDB.Close()
 
-	key, err := findApexStoreKey(db)
+	apexStoreKey, err := findApexStoreKey(levelDB)
 	if err != nil {
 		return err
 	}
-	value, err := db.Get(key, nil)
+	storedValue, err := levelDB.Get(apexStoreKey, nil)
 	if err != nil {
 		return fmt.Errorf("ler ApexExperimentStore: %w", err)
 	}
-	updated, err := update(value)
+	updatedValue, err := updateValue(storedValue)
 	if err != nil {
 		return err
 	}
-	if err := db.Put(key, updated, nil); err != nil {
+	if err := levelDB.Put(apexStoreKey, updatedValue, nil); err != nil {
 		return fmt.Errorf("gravar override do Apex: %w", err)
 	}
 	return nil
 }
 
-// isPermanentOverrideApplied consulta uma cópia temporária para não precisar
-// encerrar o Discord antes de apresentar o menu.
-func isPermanentOverrideApplied(dbPath string) (bool, error) {
-	tempDir, err := os.MkdirTemp("", "discord-screenshare-leveldb-")
+func isPermanentOverrideApplied(levelDBPath string) (bool, error) {
+	temporaryLevelDBDir, err := os.MkdirTemp("", "discord-screenshare-leveldb-")
 	if err != nil {
 		return false, fmt.Errorf("criar cópia temporária do LevelDB: %w", err)
 	}
-	defer os.RemoveAll(tempDir)
+	defer os.RemoveAll(temporaryLevelDBDir)
 
-	if err := copyLevelDB(dbPath, tempDir); err != nil {
+	if err := copyLevelDB(levelDBPath, temporaryLevelDBDir); err != nil {
 		return false, err
 	}
-	db, err := leveldb.OpenFile(tempDir, nil)
+	temporaryLevelDB, err := leveldb.OpenFile(temporaryLevelDBDir, nil)
 	if err != nil {
 		return false, fmt.Errorf("abrir cópia temporária do LevelDB: %w", err)
 	}
-	defer db.Close()
+	defer temporaryLevelDB.Close()
 
-	key, err := findApexStoreKey(db)
+	apexStoreKey, err := findApexStoreKey(temporaryLevelDB)
 	if err != nil {
 		return false, err
 	}
-	value, err := db.Get(key, nil)
+	storedValue, err := temporaryLevelDB.Get(apexStoreKey, nil)
 	if err != nil {
 		return false, fmt.Errorf("ler ApexExperimentStore na cópia temporária: %w", err)
 	}
-	return isScreenSharePermanentlyEnabled(value)
+	return isScreenSharePermanentlyEnabled(storedValue)
 }
 
-// copyLevelDB copia os arquivos do LevelDB, exceto o LOCK, que pertence ao
-// processo em execução e não deve ser copiado para a inspeção.
-func copyLevelDB(source, destination string) error {
-	entries, err := os.ReadDir(source)
+func copyLevelDB(sourceLevelDBDir, destinationLevelDBDir string) error {
+	directoryEntries, err := os.ReadDir(sourceLevelDBDir)
 	if err != nil {
-		return fmt.Errorf("ler LevelDB %s: %w", source, err)
+		return fmt.Errorf("ler LevelDB %s: %w", sourceLevelDBDir, err)
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || entry.Name() == "LOCK" {
+	for _, directoryEntry := range directoryEntries {
+		if directoryEntry.IsDir() || directoryEntry.Name() == levelDBLockFileName {
 			continue
 		}
-		if err := copyFile(filepath.Join(source, entry.Name()), filepath.Join(destination, entry.Name())); err != nil {
-			return fmt.Errorf("copiar arquivo %s do LevelDB: %w", entry.Name(), err)
+		sourceFilePath := filepath.Join(sourceLevelDBDir, directoryEntry.Name())
+		destinationFilePath := filepath.Join(destinationLevelDBDir, directoryEntry.Name())
+		if err := copyFile(sourceFilePath, destinationFilePath); err != nil {
+			return fmt.Errorf("copiar arquivo %s do LevelDB: %w", directoryEntry.Name(), err)
 		}
 	}
 	return nil
 }
 
-func copyFile(source, destination string) error {
-	input, err := os.Open(source)
+func copyFile(sourceFilePath, destinationFilePath string) error {
+	sourceFile, err := os.Open(sourceFilePath)
 	if err != nil {
 		return err
 	}
-	defer input.Close()
+	defer sourceFile.Close()
 
-	output, err := os.Create(destination)
+	destinationFile, err := os.Create(destinationFilePath)
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(output, input)
-	closeErr := output.Close()
-	if copyErr != nil {
-		return copyErr
+	_, copyError := io.Copy(destinationFile, sourceFile)
+	closeError := destinationFile.Close()
+	if copyError != nil {
+		return copyError
 	}
-	return closeErr
+	return closeError
 }
 
 func defaultDBPath() string {
-	appData := os.Getenv("APPDATA")
-	if appData == "" {
-		if configDir, err := os.UserConfigDir(); err == nil {
-			appData = configDir
+	appDataDirectory := os.Getenv("APPDATA")
+	if appDataDirectory == "" {
+		if userConfigDirectory, err := os.UserConfigDir(); err == nil {
+			appDataDirectory = userConfigDirectory
 		}
 	}
-	return filepath.Join(appData, "Discord", "Local Storage", "leveldb")
+	return filepath.Join(appDataDirectory, "Discord", "Local Storage", "leveldb")
 }
 
-func closeDiscordProcesses(processes []*winproc.Process) error {
-	for _, process := range processes {
-		if err := terminate(process.PID()); err != nil {
-			return fmt.Errorf("encerrar PID %d: %w", process.PID(), err)
+func closeDiscordProcesses(discordProcesses []*winproc.Process) error {
+	for _, discordProcess := range discordProcesses {
+		if err := terminate(discordProcess.PID()); err != nil {
+			return fmt.Errorf("encerrar PID %d: %w", discordProcess.PID(), err)
 		}
 	}
-	for _, process := range processes {
-		if err := waitForExit(process, 10*time.Second); err != nil {
+	for _, discordProcess := range discordProcesses {
+		if err := waitForExit(discordProcess, processExitTimeout); err != nil {
 			return err
 		}
 	}
@@ -261,32 +279,32 @@ func closeDiscordProcesses(processes []*winproc.Process) error {
 }
 
 func terminate(pid int) error {
-	handle, err := syscall.OpenProcess(0x0001, false, uint32(pid)) // PROCESS_TERMINATE
+	processHandle, err := syscall.OpenProcess(processTerminateAccess, false, uint32(pid))
 	if err != nil {
 		return err
 	}
-	defer syscall.CloseHandle(handle)
+	defer syscall.CloseHandle(processHandle)
 
-	result, _, callErr := terminateProcessProc.Call(uintptr(handle), 1)
-	if result == 0 {
-		return callErr
+	terminationResult, _, callError := terminateProcessFunction.Call(uintptr(processHandle), 1)
+	if terminationResult == 0 {
+		return callError
 	}
 	return nil
 }
 
-func waitForExit(process *winproc.Process, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+func waitForExit(discordProcess *winproc.Process, timeout time.Duration) error {
+	exitDeadline := time.Now().Add(timeout)
 	for {
-		running, err := process.IsRunning()
+		processRunning, err := discordProcess.IsRunning()
 		if err != nil {
-			return fmt.Errorf("verificar PID %d: %w", process.PID(), err)
+			return fmt.Errorf("verificar PID %d: %w", discordProcess.PID(), err)
 		}
-		if !running {
+		if !processRunning {
 			return nil
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timeout aguardando o Discord encerrar (PID %d)", process.PID())
+		if time.Now().After(exitDeadline) {
+			return fmt.Errorf("timeout aguardando o Discord encerrar (PID %d)", discordProcess.PID())
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(processExitPollInterval)
 	}
 }
