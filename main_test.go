@@ -55,6 +55,22 @@ func TestShowMenuRejectsInvalidOption(t *testing.T) {
 	}
 }
 
+func TestShowMenuExitOption(t *testing.T) {
+	for _, input := range []string{"S\n", "s\n"} {
+		var output bytes.Buffer
+		option, err := showMenu(strings.NewReader(input), &output, false)
+		if err != nil {
+			t.Fatalf("showMenu com entrada %q: %v", input, err)
+		}
+		if option != menuExit {
+			t.Fatalf("opção com entrada %q = %v, wanted %v", input, option, menuExit)
+		}
+		if !strings.Contains(output.String(), "S - Sair") {
+			t.Fatal("opção Sair não foi exibida")
+		}
+	}
+}
+
 func TestIsPermanentOverrideApplied(t *testing.T) {
 	dbPath := t.TempDir()
 	initial := append([]byte{1}, []byte(`{"_state":{"clientOverrides":{}},"_version":0}`)...)

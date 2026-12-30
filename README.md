@@ -21,11 +21,12 @@ Antes de apresentar o menu, o programa lê uma **cópia temporária** do LevelDB
 verificar se o override permanente já foi aplicado. Isso permite consultar o estado
 sem encerrar o Discord e sem gravar no banco real.
 
-O menu exibe a descrição da alteração e duas opções:
+O menu exibe a descrição da alteração e as opções:
 
 1. **Liberar apenas dessa vez** — implementação pendente; o Discord continua em execução.
 2. **Liberar permanente** — exibida quando o override ainda não foi aplicado.
    Quando o override já está aplicado, a segunda opção é **Desfazer liberação permanente**.
+S. **Sair** — fecha a aplicação sem encerrar o Discord.
 
 Na opção 2, o programa encerra os processos do Discord para liberar o LevelDB:
 

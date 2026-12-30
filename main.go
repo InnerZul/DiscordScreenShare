@@ -22,6 +22,7 @@ type menuOption int
 const (
 	menuTemporary menuOption = 1
 	menuPermanent menuOption = 2
+	menuExit      menuOption = 3
 )
 
 func main() {
@@ -55,6 +56,9 @@ func run() error {
 		fmt.Println("A opção \"Liberar apenas dessa vez\" ainda será implementada.")
 		fmt.Println("O Discord continua em execução.")
 		return nil
+	case menuExit:
+		fmt.Println("Aplicação encerrada. O Discord continua em execução.")
+		return nil
 	case menuPermanent:
 		if permanentApplied {
 			fmt.Println("A opção \"Desfazer liberação permanente\" será executada.")
@@ -84,9 +88,10 @@ func showMenu(input io.Reader, output io.Writer, permanentApplied bool) (menuOpt
 		secondOption = "2 - Desfazer liberação permanente"
 	}
 	fmt.Fprintln(output, secondOption)
+	fmt.Fprintln(output, "S - Sair")
 
 	for {
-		fmt.Fprint(output, "Digite 1 ou 2: ")
+		fmt.Fprint(output, "Digite 1, 2 ou S: ")
 		var choice string
 		if _, err := fmt.Fscan(input, &choice); err != nil {
 			return 0, fmt.Errorf("ler opção do menu: %w", err)
@@ -97,8 +102,10 @@ func showMenu(input io.Reader, output io.Writer, permanentApplied bool) (menuOpt
 			return menuTemporary, nil
 		case "2":
 			return menuPermanent, nil
+		case "S", "s":
+			return menuExit, nil
 		default:
-			fmt.Fprintln(output, "Opção inválida. Digite 1 ou 2.")
+			fmt.Fprintln(output, "Opção inválida. Digite 1, 2 ou S.")
 		}
 	}
 }
